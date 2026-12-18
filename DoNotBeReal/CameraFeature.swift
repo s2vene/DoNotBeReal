@@ -24,6 +24,17 @@ struct CapturedPhoto {
     let image: UIImage
 }
 
+enum PhotoAspectRatio: String, CaseIterable, Identifiable {
+    case standard = "3:4"
+    case story = "9:16"
+
+    var id: Self { self }
+    var canvasSize: CGSize {
+        CGSize(width: 1080, height: self == .standard ? 1440 : 1920)
+    }
+    var value: CGFloat { canvasSize.width / canvasSize.height }
+}
+
 enum PiPCorner: CaseIterable {
     case topLeading, topTrailing, bottomLeading, bottomTrailing
 
@@ -32,13 +43,17 @@ enum PiPCorner: CaseIterable {
 }
 
 struct CaptureResult: Identifiable {
-    enum Kind { case photos([CapturedPhoto]); case video(URL) }
+    enum Kind {
+        case photos([CapturedPhoto], aspectRatio: PhotoAspectRatio)
+        case video(URL)
+    }
     let id = UUID()
     let kind: Kind
 
     func shareItems(primaryIndex: Int, corner: PiPCorner) -> [Any] {
         switch kind {
-        case .photos(let photos): [PhotoCompositor.render(photos: photos, primaryIndex: primaryIndex, corner: corner)]
+        case .photos(let photos, let aspectRatio):
+            [PhotoCompositor.render(photos: photos, aspectRatio: aspectRatio, primaryIndex: primaryIndex, corner: corner)]
         case .video(let url): [url]
         }
     }
@@ -48,8 +63,8 @@ struct CaptureResult: Identifiable {
         guard status == .authorized || status == .limited else { throw CameraError.photoLibraryDenied }
         try await PHPhotoLibrary.shared().performChanges {
             switch kind {
-            case .photos(let photos):
-                let image = PhotoCompositor.render(photos: photos, primaryIndex: primaryIndex, corner: corner)
+            case .photos(let photos, let aspectRatio):
+                let image = PhotoCompositor.render(photos: photos, aspectRatio: aspectRatio, primaryIndex: primaryIndex, corner: corner)
                 PHAssetChangeRequest.creationRequestForAsset(from: image)
             case .video(let url): PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: url)
             }
@@ -58,9 +73,9 @@ struct CaptureResult: Identifiable {
 }
 
 private enum PhotoCompositor {
-    static func render(photos: [CapturedPhoto], primaryIndex: Int, corner: PiPCorner) -> UIImage {
+    static func render(photos: [CapturedPhoto], aspectRatio: PhotoAspectRatio, primaryIndex: Int, corner: PiPCorner) -> UIImage {
         guard !photos.isEmpty else { return UIImage() }
-        let canvasSize = CGSize(width: 1080, height: 1440)
+        let canvasSize = aspectRatio.canvasSize
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
         format.opaque = true
@@ -201,7 +216,7 @@ enum CameraError: LocalizedError {
         }
     }
 
-    func capturePair(startingWith side: CameraSide) {
+    func capturePair(startingWith side: CameraSide, aspectRatio: PhotoAspectRatio) {
         guard !isBusy else { return }
         isBusy = true
         waitingImage = nil
@@ -230,7 +245,7 @@ enum CameraError: LocalizedError {
                                                 self.sessionQueue.async { try? self.configurePhotoSession(side: side) }
                                                 Task { @MainActor in
                                                     self.countdown = 0; self.isBusy = false; self.waitingImage = nil
-                                                    self.result = CaptureResult(kind: .photos([first, second]))
+                                                    self.result = CaptureResult(kind: .photos([first, second], aspectRatio: aspectRatio))
                                                 }
                                             }
                                         }

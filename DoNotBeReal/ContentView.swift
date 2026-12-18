@@ -6,6 +6,7 @@ struct ContentView: View {
     @State private var mode: CaptureMode = .photo
     @State private var firstCamera: CameraSide = .front
     @State private var result: CaptureResult?
+    @AppStorage("photoAspectRatio") private var photoAspectRatio: PhotoAspectRatio = .standard
     private let isPreview: Bool
 
     init(isPreview: Bool = false) {
@@ -22,7 +23,7 @@ struct ContentView: View {
                     else if mode == .video { MultiCameraPreview(controller: camera) }
                     else { CameraPreview(session: camera.photoSession) }
                 }
-                .aspectRatio(3 / 4, contentMode: .fit)
+                .aspectRatio(mode == .photo ? photoAspectRatio.value : 3 / 4, contentMode: .fit)
                 .overlay(alignment: .top) { statusOverlay }
                 .overlay { waitingOverlay }
                 .overlay {
@@ -63,11 +64,40 @@ struct ContentView: View {
         HStack {
             Text("BeFake.").font(.title2.bold())
             Spacer()
-            if mode == .video, camera.isRecording {
+            if mode == .photo {
+                photoAspectRatioMenu
+            } else if camera.isRecording {
                 Label(camera.recordingTime.clockText, systemImage: "record.circle.fill")
                     .font(.system(.body, design: .monospaced).weight(.semibold)).foregroundStyle(.red)
             }
         }.padding(.vertical, 14)
+    }
+
+    private var photoAspectRatioMenu: some View {
+        Menu {
+            Picker("사진 비율", selection: $photoAspectRatio) {
+                ForEach(PhotoAspectRatio.allCases) { aspectRatio in
+                    Text(aspectRatio == .story ? "9:16 (스토리)" : "3:4 (기본)")
+                        .tag(aspectRatio)
+                }
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Text(photoAspectRatio.rawValue).monospacedDigit()
+                Image(systemName: "chevron.down").font(.system(size: 9, weight: .bold))
+            }
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 12)
+            .frame(minHeight: 44)
+            .background(alignment: .center) {
+                Capsule().fill(.white.opacity(0.14)).frame(height: 32)
+            }
+        }
+        .disabled(camera.isBusy)
+        .opacity(camera.isBusy ? 0.45 : 1)
+        .accessibilityLabel("사진 비율")
+        .accessibilityValue(photoAspectRatio.rawValue)
     }
 
     private var cameraControlsOverlay: some View {
@@ -144,11 +174,13 @@ struct ContentView: View {
     @ViewBuilder private var waitingOverlay: some View {
         if let image = camera.waitingImage, mode == .photo {
             ZStack {
-                Image(uiImage: image)
-                    .resizable()
-                    .scaledToFill()
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .clipped()
+                GeometryReader { geometry in
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: geometry.size.width, height: geometry.size.height)
+                        .clipped()
+                }
 
                 Color.black.opacity(0.5)
 
@@ -168,7 +200,7 @@ struct ContentView: View {
     private var controls: some View {
         VStack(spacing: 12) {
             Button {
-                if mode == .photo { camera.capturePair(startingWith: firstCamera) }
+                if mode == .photo { camera.capturePair(startingWith: firstCamera, aspectRatio: photoAspectRatio) }
                 else if camera.isRecording { camera.stopRecording() }
                 else { camera.startRecording() }
             } label: {
@@ -229,8 +261,8 @@ private struct ResultView: View {
                 Color.black.ignoresSafeArea()
                 Group {
                     switch result.kind {
-                    case .photos(let photos):
-                        PhotoPairView(photos: photos, primaryIndex: $primaryIndex, pipCorner: $pipCorner)
+                    case .photos(let photos, let aspectRatio):
+                        PhotoPairView(photos: photos, aspectRatio: aspectRatio, primaryIndex: $primaryIndex, pipCorner: $pipCorner)
                     case .video(let url): VideoPlayer(player: AVPlayer(url: url)).aspectRatio(3 / 4, contentMode: .fit)
                     }
                 }
@@ -268,6 +300,7 @@ private struct ResultView: View {
 
 private struct PhotoPairView: View {
     let photos: [CapturedPhoto]
+    let aspectRatio: PhotoAspectRatio
     @Binding var primaryIndex: Int
     @Binding var pipCorner: PiPCorner
     @GestureState private var dragOffset: CGSize = .zero
@@ -327,7 +360,7 @@ private struct PhotoPairView: View {
                 }
             }
         }
-        .aspectRatio(3 / 4, contentMode: .fit)
+        .aspectRatio(aspectRatio.value, contentMode: .fit)
     }
 
     private func pipOrigin(container: CGSize, pip: CGSize) -> CGPoint {
