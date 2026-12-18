@@ -254,6 +254,7 @@ private struct ResultView: View {
     @State private var message: String?
     @State private var primaryIndex = 0
     @State private var pipCorner: PiPCorner = .topLeading
+    @State private var isSharingToInstagram = false
 
     var body: some View {
         NavigationStack {
@@ -271,6 +272,22 @@ private struct ResultView: View {
                 .padding(.bottom, 8)
             }
             .navigationTitle("촬영 결과").navigationBarTitleDisplayMode(.inline)
+            .safeAreaInset(edge: .bottom) {
+                if case .photos = result.kind {
+                    Button {
+                        shareToInstagram()
+                    } label: {
+                        Label("Instagram 스토리", systemImage: "camera")
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.white)
+                    .foregroundStyle(.black)
+                    .disabled(isSharingToInstagram)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 8)
+                }
+            }
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) { Button("다시 찍기") { dismiss() } }
                 ToolbarItemGroup(placement: .topBarTrailing) {
@@ -285,6 +302,14 @@ private struct ResultView: View {
                 Button("확인", role: .cancel) {}
             } message: { Text(message ?? "") }
         }.preferredColorScheme(.dark)
+    }
+
+    private func shareToInstagram() {
+        isSharingToInstagram = true
+        Task {
+            defer { isSharingToInstagram = false }
+            message = await result.sharePhotoToInstagramStory(primaryIndex: primaryIndex, corner: pipCorner)
+        }
     }
 
     private func save() {

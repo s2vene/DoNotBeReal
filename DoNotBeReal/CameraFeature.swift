@@ -58,6 +58,30 @@ struct CaptureResult: Identifiable {
         }
     }
 
+    @MainActor func sharePhotoToInstagramStory(primaryIndex: Int, corner: PiPCorner) async -> String? {
+        guard case .photos(let photos, let aspectRatio) = kind, !photos.isEmpty else {
+            return "공유할 사진이 없어요."
+        }
+        guard let appID = Bundle.main.object(forInfoDictionaryKey: "FacebookAppID") as? String,
+              !appID.isEmpty,
+              let url = URL(string: "instagram-stories://share?source_application=\(appID)") else {
+            return "Instagram 공유 설정을 확인해 주세요."
+        }
+        guard UIApplication.shared.canOpenURL(url) else {
+            return "Instagram 앱을 설치한 후 다시 시도해 주세요."
+        }
+        let image = PhotoCompositor.render(photos: photos, aspectRatio: aspectRatio, primaryIndex: primaryIndex, corner: corner)
+        guard let imageData = image.jpegData(compressionQuality: 0.95) else {
+            return "공유할 사진을 준비하지 못했어요."
+        }
+        UIPasteboard.general.setItems(
+            [["com.instagram.sharedSticker.backgroundImage": imageData]],
+            options: [.expirationDate: Date().addingTimeInterval(5 * 60), .localOnly: true]
+        )
+        let opened = await UIApplication.shared.open(url)
+        return opened ? nil : "Instagram을 열지 못했어요. 다시 시도해 주세요."
+    }
+
     @MainActor func saveToPhotoLibrary(primaryIndex: Int, corner: PiPCorner) async throws {
         let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
         guard status == .authorized || status == .limited else { throw CameraError.photoLibraryDenied }
