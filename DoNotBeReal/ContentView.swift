@@ -312,20 +312,24 @@ private struct ResultView: View {
             }
             .navigationTitle("촬영 결과").navigationBarTitleDisplayMode(.inline)
             .safeAreaInset(edge: .bottom) {
-                if case .photos = result.kind {
-                    Button {
-                        shareToInstagram()
-                    } label: {
-                        Label("Instagram 스토리", systemImage: "camera")
+                Button {
+                    shareToInstagram()
+                } label: {
+                    if isSharingToInstagram {
+                        ProgressView()
+                            .tint(.black)
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                    } else {
+                        Label(instagramStoryTitle, systemImage: "camera")
                             .frame(maxWidth: .infinity, minHeight: 44)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.white)
-                    .foregroundStyle(.black)
-                    .disabled(isSharingToInstagram)
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 8)
                 }
+                .buttonStyle(.borderedProminent)
+                .tint(.white)
+                .foregroundStyle(.black)
+                .disabled(isSharingToInstagram)
+                .padding(.horizontal, 16)
+                .padding(.bottom, 8)
             }
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) { Button("다시 찍기") { dismiss() } }
@@ -343,11 +347,16 @@ private struct ResultView: View {
         }.preferredColorScheme(.dark)
     }
 
+    private var instagramStoryTitle: String {
+        if case .video = result.kind { return "Instagram 스토리 · 최대 20초" }
+        return "Instagram 스토리"
+    }
+
     private func shareToInstagram() {
         isSharingToInstagram = true
         Task {
             defer { isSharingToInstagram = false }
-            message = await result.sharePhotoToInstagramStory(primaryIndex: primaryIndex, corner: pipCorner)
+            message = await result.shareToInstagramStory(primaryIndex: primaryIndex, corner: pipCorner)
         }
     }
 

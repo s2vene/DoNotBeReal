@@ -58,10 +58,7 @@ struct CaptureResult: Identifiable {
         }
     }
 
-    @MainActor func sharePhotoToInstagramStory(primaryIndex: Int, corner: PiPCorner) async -> String? {
-        guard case .photos(let photos, let aspectRatio) = kind, !photos.isEmpty else {
-            return "공유할 사진이 없어요."
-        }
+    @MainActor func shareToInstagramStory(primaryIndex: Int, corner: PiPCorner) async -> String? {
         guard let appID = Bundle.main.object(forInfoDictionaryKey: "FacebookAppID") as? String,
               !appID.isEmpty,
               let url = URL(string: "instagram-stories://share?source_application=\(appID)") else {
@@ -70,16 +67,48 @@ struct CaptureResult: Identifiable {
         guard UIApplication.shared.canOpenURL(url) else {
             return "Instagram 앱을 설치한 후 다시 시도해 주세요."
         }
-        let image = PhotoCompositor.render(photos: photos, aspectRatio: aspectRatio, primaryIndex: primaryIndex, corner: corner)
-        guard let imageData = image.jpegData(compressionQuality: 0.95) else {
-            return "공유할 사진을 준비하지 못했어요."
+        let item: [String: Data]
+        switch kind {
+        case .photos(let photos, let aspectRatio):
+            let image = PhotoCompositor.render(photos: photos, aspectRatio: aspectRatio, primaryIndex: primaryIndex, corner: corner)
+            guard let imageData = image.jpegData(compressionQuality: 0.95) else {
+                return "공유할 사진을 준비하지 못했어요."
+            }
+            item = ["com.instagram.sharedSticker.backgroundImage": imageData]
+        case .video(let videoURL, _):
+            do {
+                item = ["com.instagram.sharedSticker.backgroundVideo": try await instagramVideoData(from: videoURL)]
+            } catch {
+                return "공유할 동영상을 준비하지 못했어요."
+            }
         }
         UIPasteboard.general.setItems(
-            [["com.instagram.sharedSticker.backgroundImage": imageData]],
+            [item],
             options: [.expirationDate: Date().addingTimeInterval(5 * 60), .localOnly: true]
         )
         let opened = await UIApplication.shared.open(url)
         return opened ? nil : "Instagram을 열지 못했어요. 다시 시도해 주세요."
+    }
+
+    @MainActor private func instagramVideoData(from url: URL) async throws -> Data {
+        let asset = AVURLAsset(url: url)
+        let duration = try await asset.load(.duration)
+        guard let exporter = AVAssetExportSession(asset: asset, presetName: AVAssetExportPreset1920x1080) else {
+            throw CameraError.recordingFailed
+        }
+        let outputURL = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).mp4")
+        defer { try? FileManager.default.removeItem(at: outputURL) }
+        let storyLimit = CMTime(seconds: 20, preferredTimescale: 600)
+        exporter.timeRange = CMTimeRange(start: .zero, duration: min(duration, storyLimit))
+        if #available(iOS 18.0, *) {
+            try await exporter.export(to: outputURL, as: .mp4)
+        } else {
+            exporter.outputURL = outputURL
+            exporter.outputFileType = .mp4
+            await exporter.export()
+            guard exporter.status == .completed else { throw exporter.error ?? CameraError.recordingFailed }
+        }
+        return try Data(contentsOf: outputURL)
     }
 
     @MainActor func saveToPhotoLibrary(primaryIndex: Int, corner: PiPCorner) async throws {
