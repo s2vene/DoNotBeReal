@@ -5,6 +5,9 @@ struct ContentView: View {
     @StateObject private var camera = CameraController()
     @State private var mode: CaptureMode = .photo
     @State private var firstCamera: CameraSide = .front
+    @State private var videoPrimary: CameraSide = .back
+    @GestureState private var isMagnifying = false
+    @State private var videoPinchStart: CGFloat?
     @State private var result: CaptureResult?
     @AppStorage("photoAspectRatio") private var photoAspectRatio: PhotoAspectRatio = .standard
     private let isPreview: Bool
@@ -20,7 +23,7 @@ struct ContentView: View {
                 header
                 Group {
                     if isPreview { CameraPreviewPlaceholder() }
-                    else if mode == .video { MultiCameraPreview(controller: camera) }
+                    else if mode == .video { MultiCameraPreview(controller: camera, primary: videoPrimary) }
                     else { CameraPreview(session: camera.photoSession) }
                 }
                 .aspectRatio(mode == .photo ? photoAspectRatio.value : 3 / 4, contentMode: .fit)
@@ -49,8 +52,16 @@ struct ContentView: View {
             guard !isPreview else { return }
             await camera.prepare(for: .photo, side: .front)
         }
-        .onChange(of: mode) { _, value in camera.changeMode(to: value, side: firstCamera) }
-        .onChange(of: firstCamera) { _, value in if mode == .photo { camera.selectCamera(value) } }
+        .onChange(of: mode) { _, value in
+            guard !isPreview else { return }
+            camera.changeMode(to: value, side: firstCamera)
+        }
+        .onChange(of: firstCamera) { _, value in
+            if !isPreview, mode == .photo { camera.selectCamera(value) }
+        }
+        .onChange(of: isMagnifying) { _, active in
+            if !active { videoPinchStart = nil }
+        }
         .onReceive(camera.$result.compactMap { $0 }) { value in result = value; camera.result = nil }
         .fullScreenCover(item: $result) { ResultView(result: $0) }
         .alert("카메라를 사용할 수 없어요", isPresented: Binding(
@@ -101,14 +112,15 @@ struct ContentView: View {
     }
 
     private var cameraControlsOverlay: some View {
-        HStack(alignment: .center) {
-            flashButton
-            Spacer()
-            if mode == .photo, firstCamera == .back {
+        ZStack {
+            HStack {
+                if mode == .photo { flashButton }
+                Spacer()
+                cameraSwitchButton
+            }
+            if (mode == .video && camera.isVideoReady) || (mode == .photo && firstCamera == .back) {
                 zoomButton
             }
-            Spacer()
-            cameraSwitchButton
         }
         .padding(16)
     }
@@ -130,10 +142,13 @@ struct ContentView: View {
     }
 
     private var zoomButton: some View {
-        Button {
-            camera.toggleRearZoom()
+        let zoom = mode == .video ? camera.videoZoom[videoPrimary, default: 1] : camera.displayedZoomFactor
+        let hasUltraWide = mode == .photo || camera.videoMinimumZoom[videoPrimary, default: 1] < 1
+        return Button {
+            if mode == .video { camera.toggleVideoZoom(side: videoPrimary) }
+            else { camera.toggleRearZoom() }
         } label: {
-            Text(camera.displayedZoomFactor.zoomText)
+            Text(zoom.zoomText)
                 .font(.system(size: 12, weight: .semibold, design: .rounded))
                 .foregroundStyle(.white)
                 .monospacedDigit()
@@ -142,13 +157,14 @@ struct ContentView: View {
         }
         .buttonStyle(.plain)
         .disabled(camera.isBusy)
-        .accessibilityLabel("현재 확대 배율 \(camera.displayedZoomFactor.zoomText)")
-        .accessibilityHint("두 번 탭하여 0.5배와 1배를 전환합니다")
+        .accessibilityLabel("현재 확대 배율 \(zoom.zoomText)")
+        .accessibilityHint(hasUltraWide ? "두 번 탭하여 0.5배와 1배를 전환합니다" : "두 번 탭하여 확대 배율을 전환합니다")
     }
 
     private var cameraSwitchButton: some View {
         Button {
-            firstCamera = firstCamera.opposite
+            if mode == .photo { firstCamera = firstCamera.opposite }
+            else { videoPrimary = videoPrimary.opposite }
         } label: {
             Image(systemName: "arrow.triangle.2.circlepath.camera.fill")
                 .font(.system(size: 16, weight: .semibold))
@@ -157,15 +173,15 @@ struct ContentView: View {
                 .background(.black.opacity(0.5), in: Circle())
         }
         .buttonStyle(.plain)
-        .disabled(camera.isBusy || mode != .photo)
-        .opacity(camera.isBusy || mode != .photo ? 0.45 : 1)
-        .accessibilityLabel("\(firstCamera.opposite.title) 카메라로 전환")
+        .disabled(camera.isBusy || camera.isRecording)
+        .opacity(camera.isBusy || camera.isRecording ? 0.45 : 1)
+        .accessibilityLabel(mode == .photo ? "\(firstCamera.opposite.title) 카메라로 전환" : "\(videoPrimary.opposite.title) 카메라를 크게 표시")
     }
 
     @ViewBuilder private var statusOverlay: some View {
-        if mode == .video {
+        if mode == .video, !camera.isVideoReady {
             Text(!camera.multiCamSupported ? "이 기기는 동시 촬영을 지원하지 않아요" :
-                    (camera.isVideoReady ? "후면 + 전면 동시 촬영" : "카메라 준비 중…"))
+                    (camera.videoSetupFailed ? "사진 모드로 돌아가 다시 시도해 주세요" : "카메라 준비 중…"))
                 .font(.subheadline.weight(.semibold)).padding(.horizontal, 14).padding(.vertical, 8)
                 .background(.black.opacity(0.6), in: Capsule()).padding(.top, 16)
         }
@@ -198,11 +214,20 @@ struct ContentView: View {
     }
 
     private var controls: some View {
-        VStack(spacing: 12) {
+        VStack(spacing: 24) {
+            Picker("촬영 모드", selection: $mode) {
+                ForEach(CaptureMode.allCases) { mode in
+                    Text(mode.title).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+            .frame(maxWidth: 210)
+            .disabled(camera.isBusy || camera.isRecording || (!isPreview && !camera.isCameraAuthorized))
+
             Button {
                 if mode == .photo { camera.capturePair(startingWith: firstCamera, aspectRatio: photoAspectRatio) }
                 else if camera.isRecording { camera.stopRecording() }
-                else { camera.startRecording() }
+                else { camera.startRecording(primary: videoPrimary) }
             } label: {
                 ZStack {
                     Circle().stroke(.white, lineWidth: 4).frame(width: 78, height: 78)
@@ -213,16 +238,26 @@ struct ContentView: View {
                     }
                 }
             }
-            .disabled(camera.isBusy || (mode == .video && (!camera.multiCamSupported || !camera.isVideoReady)))
+            .disabled(camera.isBusy || !camera.isCameraAuthorized || (mode == .video && !camera.isVideoReady))
             .opacity(camera.isBusy ? 0.5 : 1)
-            
-        }.frame(maxWidth: .infinity).frame(minHeight: 128)
+            .accessibilityLabel(mode == .photo ? "사진 촬영" : (camera.isRecording ? "녹화 중지" : "녹화 시작"))
+        }
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity)
     }
 
     private var zoomGesture: some Gesture {
         MagnifyGesture()
+            .updating($isMagnifying) { _, active, _ in active = true }
             .onChanged { value in
-                if mode == .photo, firstCamera == .back { camera.setZoom(camera.zoomAtGestureStart * value.magnification) }
+                guard !camera.isBusy else { return }
+                if mode == .video, camera.isVideoReady {
+                    let start = videoPinchStart ?? camera.videoZoom[videoPrimary, default: 1]
+                    videoPinchStart = start
+                    camera.setVideoZoom(start * value.magnification, side: videoPrimary)
+                } else if mode == .photo, firstCamera == .back {
+                    camera.setZoom(camera.zoomAtGestureStart * value.magnification)
+                }
             }
             .onEnded { _ in camera.finishZoomGesture() }
     }

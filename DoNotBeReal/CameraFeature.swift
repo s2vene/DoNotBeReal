@@ -171,7 +171,12 @@ enum CameraError: LocalizedError {
     @Published var minimumZoom: CGFloat = 1
     @Published var maximumZoom: CGFloat = 5
     @Published var multiCamSupported = AVCaptureMultiCamSession.isMultiCamSupported
+    @Published private(set) var isCameraAuthorized = false
     @Published var isVideoReady = false
+    @Published private(set) var videoSetupFailed = false
+    @Published private(set) var videoZoom: [CameraSide: CGFloat] = [:]
+    @Published private(set) var videoMinimumZoom: [CameraSide: CGFloat] = [:]
+    @Published private(set) var videoZoomLimits: [CameraSide: CGFloat] = [:]
     @Published var waitingImage: UIImage?
     @Published var shutterFlashVisible = false
     @Published var frontFlashVisible = false
@@ -193,6 +198,8 @@ enum CameraError: LocalizedError {
     private var audioOutput: AVCaptureAudioDataOutput?
     private weak var backPreviewLayer: AVCaptureVideoPreviewLayer?
     private weak var frontPreviewLayer: AVCaptureVideoPreviewLayer?
+    private var previewRotations: [CameraSide: (AVCaptureDevice.RotationCoordinator, NSKeyValueObservation)] = [:]
+    private var captureRotations: [CameraSide: AVCaptureDevice.RotationCoordinator] = [:]
     private var videoPreparationID = UUID()
     private var currentSide: CameraSide = .front
     private var rearOneXZoom: CGFloat = 1
@@ -206,31 +213,36 @@ enum CameraError: LocalizedError {
         guard await requestAccess(for: .video) else { errorMessage = CameraError.cameraDenied.localizedDescription; return }
         guard preparationID == videoPreparationID else { return }
         changeMode(to: mode, side: side)
+        isCameraAuthorized = true
     }
 
     func changeMode(to mode: CaptureMode, side: CameraSide) {
         stopSessions()
         isVideoReady = false
+        videoSetupFailed = false
         videoPreparationID = UUID()
-        if mode == .photo { selectCamera(side) }
+        if mode == .photo { selectCamera(side, reconfigure: true) }
         else {
+            guard multiCamSupported else { return }
             let preparationID = videoPreparationID
-            DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
-                guard let self, self.videoPreparationID == preparationID, !self.isVideoReady else { return }
-                self.errorMessage = "동영상 카메라 준비 시간이 초과되었습니다. 사진 모드로 전환했다가 다시 시도해 주세요."
-            }
             Task {
-                guard await requestAccess(for: .audio) else { errorMessage = CameraError.microphoneDenied.localizedDescription; return }
+                let microphoneAllowed = await requestAccess(for: .audio)
+                guard self.videoPreparationID == preparationID else { return }
+                guard microphoneAllowed else {
+                    videoSetupFailed = true
+                    errorMessage = CameraError.microphoneDenied.localizedDescription
+                    return
+                }
                 configureMultiCam(preparationID: preparationID)
             }
         }
     }
 
-    func selectCamera(_ side: CameraSide) {
+    func selectCamera(_ side: CameraSide, reconfigure: Bool = false) {
         sessionQueue.async { [weak self] in
             guard let self else { return }
             do {
-                if self.currentSide != side || self.photoInput == nil {
+                if reconfigure || self.currentSide != side || self.photoInput == nil {
                     try self.configurePhotoSession(side: side)
                 }
                 if !self.photoSession.isRunning { self.photoSession.startRunning() }
@@ -303,37 +315,75 @@ enum CameraError: LocalizedError {
         finishZoomGesture()
     }
 
-    func startRecording() {
-        guard multiCamSupported, isVideoReady, !isRecording,
-              backVideoOutput != nil, frontVideoOutput != nil else { return }
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("DoNotBeReal-\(UUID().uuidString).mov")
-        let recorder = MultiCamRecorder(outputURL: url, callbackQueue: sampleQueue)
-        self.recorder = recorder
-        backVideoOutput?.setSampleBufferDelegate(recorder, queue: sampleQueue)
-        frontVideoOutput?.setSampleBufferDelegate(recorder, queue: sampleQueue)
-        audioOutput?.setSampleBufferDelegate(recorder, queue: sampleQueue)
-        recorder.identify(back: backVideoOutput, front: frontVideoOutput, audio: audioOutput)
-        recorder.start()
-        isRecording = true; recordingTime = 0
-        timer?.invalidate()
-        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                guard let self else { return }
-                self.recordingTime += 1
-                if self.recordingTime >= 60 { self.stopRecording() }
+    func setVideoZoom(_ value: CGFloat, side: CameraSide) {
+        guard isVideoReady, let limit = videoZoomLimits[side],
+              let minimum = videoMinimumZoom[side],
+              let device = (side == .front ? frontInput : backInput)?.device else { return }
+        let zoom = min(max(value, minimum), limit)
+        videoZoom[side] = zoom
+        sessionQueue.async { [weak self] in
+            do {
+                try device.lockForConfiguration()
+                defer { device.unlockForConfiguration() }
+                device.videoZoomFactor = min(device.minAvailableVideoZoomFactor * zoom / minimum, device.maxAvailableVideoZoomFactor)
+            } catch {
+                Task { @MainActor in self?.errorMessage = error.localizedDescription }
             }
         }
     }
 
-    func stopRecording() {
-        guard isRecording else { return }
-        isRecording = false; timer?.invalidate(); timer = nil
-        let activeRecorder = recorder; recorder = nil
-        activeRecorder?.stop { [weak self] outcome in
+    func toggleVideoZoom(side: CameraSide) {
+        let minimum = videoMinimumZoom[side, default: 1]
+        let alternate = minimum < 1 ? minimum : min(2, videoZoomLimits[side, default: 1])
+        setVideoZoom(abs(videoZoom[side, default: 1] - 1) < 0.05 ? alternate : 1, side: side)
+    }
+
+    func startRecording(primary: CameraSide) {
+        guard isVideoReady, !isRecording, !isBusy,
+              backVideoOutput != nil, frontVideoOutput != nil,
+              let backRotation = captureRotations[.back],
+              let frontRotation = captureRotations[.front] else { return }
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("DoNotBeReal-\(UUID().uuidString).mov")
+        let recorder = MultiCamRecorder(
+            outputURL: url, callbackQueue: sampleQueue, primary: primary,
+            backAngle: backRotation.videoRotationAngleForHorizonLevelCapture,
+            frontAngle: frontRotation.videoRotationAngleForHorizonLevelCapture
+        )
+        self.recorder = recorder
+        recorder.identify(back: backVideoOutput, front: frontVideoOutput, audio: audioOutput)
+        recorder.start()
+        backVideoOutput?.setSampleBufferDelegate(recorder, queue: sampleQueue)
+        frontVideoOutput?.setSampleBufferDelegate(recorder, queue: sampleQueue)
+        audioOutput?.setSampleBufferDelegate(recorder, queue: sampleQueue)
+        isRecording = true; recordingTime = 0
+        let startedAt = ProcessInfo.processInfo.systemUptime
+        let timer = Timer(timeInterval: 0.2, repeats: true) { [weak self] _ in
             Task { @MainActor in
+                guard let self, self.isRecording else { return }
+                let duration = MultiCamRecorder.maximumDuration.seconds
+                self.recordingTime = min(ProcessInfo.processInfo.systemUptime - startedAt, duration)
+                if self.recordingTime >= duration { self.stopRecording() }
+            }
+        }
+        self.timer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    func stopRecording() {
+        guard isRecording, let activeRecorder = recorder else { return }
+        isRecording = false; timer?.invalidate(); timer = nil
+        isBusy = true
+        recorder = nil
+        activeRecorder.stop { [weak self] outcome in
+            Task { @MainActor in
+                guard let self else { return }
+                self.backVideoOutput?.setSampleBufferDelegate(nil, queue: nil)
+                self.frontVideoOutput?.setSampleBufferDelegate(nil, queue: nil)
+                self.audioOutput?.setSampleBufferDelegate(nil, queue: nil)
+                self.isBusy = false
                 switch outcome {
-                case .success(let url): self?.result = CaptureResult(kind: .video(url))
-                case .failure(let error): self?.errorMessage = error.localizedDescription
+                case .success(let url): self.result = CaptureResult(kind: .video(url))
+                case .failure(let error): self.errorMessage = error.localizedDescription
                 }
             }
         }
@@ -349,20 +399,38 @@ enum CameraError: LocalizedError {
 
     private func connectPreviewLayersIfPossible() {
         guard let back = backPreviewLayer, let front = frontPreviewLayer,
-              let backPort = backInput?.ports.first(where: { $0.mediaType == .video }),
-              let frontPort = frontInput?.ports.first(where: { $0.mediaType == .video }) else { return }
+              let backInput, let frontInput else { return }
         multiSession.beginConfiguration()
-        defer { multiSession.commitConfiguration() }
-        if back.connection == nil {
-            let connection = AVCaptureConnection(inputPort: backPort, videoPreviewLayer: back)
-            if connection.isVideoRotationAngleSupported(90) { connection.videoRotationAngle = 90 }
-            if multiSession.canAddConnection(connection) { multiSession.addConnection(connection) }
+        let previews: [(CameraSide, AVCaptureVideoPreviewLayer, AVCaptureDeviceInput)] = [
+            (.back, back, backInput), (.front, front, frontInput)
+        ]
+        for (_, layer, input) in previews where layer.connection == nil {
+            guard let port = input.ports.first(where: { $0.mediaType == .video }) else { continue }
+            let connection = AVCaptureConnection(inputPort: port, videoPreviewLayer: layer)
+            guard multiSession.canAddConnection(connection) else { continue }
+            multiSession.addConnection(connection)
+            if connection.isVideoMirroringSupported {
+                connection.automaticallyAdjustsVideoMirroring = false
+                connection.isVideoMirrored = false
+            }
         }
-        if front.connection == nil {
-            let connection = AVCaptureConnection(inputPort: frontPort, videoPreviewLayer: front)
-            if connection.isVideoRotationAngleSupported(90) { connection.videoRotationAngle = 90 }
-            if connection.isVideoMirroringSupported { connection.isVideoMirrored = true }
-            if multiSession.canAddConnection(connection) { multiSession.addConnection(connection) }
+        multiSession.commitConfiguration()
+        let connectedPreviews = previews.compactMap { side, layer, input in
+            layer.connection.map { (side, layer, input.device, $0) }
+        }
+        Task { @MainActor in
+            for (side, layer, device, connection) in connectedPreviews where layer.connection === connection {
+                let coordinator = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: layer)
+                let observation = coordinator.observe(\.videoRotationAngleForHorizonLevelPreview, options: [.initial, .new]) {
+                    [weak connection, weak layer] coordinator, _ in
+                    guard let connection, layer?.connection === connection else { return }
+                    let angle = coordinator.videoRotationAngleForHorizonLevelPreview
+                    if connection.isVideoRotationAngleSupported(angle) {
+                        connection.videoRotationAngle = angle
+                    }
+                }
+                self.previewRotations[side] = (coordinator, observation)
+            }
         }
     }
 
@@ -383,7 +451,7 @@ enum CameraError: LocalizedError {
     }
 
     private func configurePhotoSession(side: CameraSide, useWidestZoom: Bool = false) throws {
-        let device = try cameraDevice(for: side, multiCam: false)
+        let device = try photoDevice(for: side)
         let input = try AVCaptureDeviceInput(device: device)
         photoSession.beginConfiguration(); defer { photoSession.commitConfiguration() }
         photoSession.sessionPreset = .photo
@@ -509,8 +577,24 @@ enum CameraError: LocalizedError {
         sessionQueue.async { [weak self] in
             guard let self else { return }
             do {
-                let backDevice = try self.cameraDevice(for: .back, multiCam: true)
-                let frontDevice = try self.cameraDevice(for: .front, multiCam: true)
+                let discovery = AVCaptureDevice.DiscoverySession(
+                    deviceTypes: [.builtInWideAngleCamera, .builtInUltraWideCamera, .builtInTrueDepthCamera],
+                    mediaType: .video,
+                    position: .unspecified
+                )
+                let pairs = discovery.supportedMultiCamDeviceSets.filter { devices in
+                    devices.count == 2 && devices.contains { $0.position == .front } && devices.contains { $0.position == .back }
+                }
+                let pair = pairs.first { devices in
+                    devices.contains { $0.deviceType == .builtInUltraWideCamera }
+                        && devices.contains { $0.position == .front && $0.deviceType == .builtInWideAngleCamera }
+                } ?? pairs.first { devices in
+                    devices.allSatisfy { $0.deviceType == .builtInWideAngleCamera }
+                } ?? pairs.first
+                guard let backDevice = pair?.first(where: { $0.position == .back }),
+                      let frontDevice = pair?.first(where: { $0.position == .front }) else {
+                    throw CameraError.multiCamUnavailable
+                }
                 try self.configureMultiCamFormat(for: backDevice)
                 try self.configureMultiCamFormat(for: frontDevice)
                 let backInput = try AVCaptureDeviceInput(device: backDevice)
@@ -537,13 +621,16 @@ enum CameraError: LocalizedError {
                 }
                 let backConnection = AVCaptureConnection(inputPorts: [backPort], output: backOutput)
                 let frontConnection = AVCaptureConnection(inputPorts: [frontPort], output: frontOutput)
-                if backConnection.isVideoRotationAngleSupported(90) { backConnection.videoRotationAngle = 90 }
-                if frontConnection.isVideoRotationAngleSupported(90) { frontConnection.videoRotationAngle = 90 }
-                if frontConnection.isVideoMirroringSupported { frontConnection.isVideoMirrored = true }
                 guard self.multiSession.canAddConnection(backConnection), self.multiSession.canAddConnection(frontConnection) else {
                     self.multiSession.commitConfiguration(); throw CameraError.configurationFailed
                 }
                 self.multiSession.addConnection(backConnection); self.multiSession.addConnection(frontConnection)
+                for connection in [backConnection, frontConnection] {
+                    if connection.isVideoMirroringSupported {
+                        connection.automaticallyAdjustsVideoMirroring = false
+                        connection.isVideoMirrored = false
+                    }
+                }
                 if let mic = AVCaptureDevice.default(for: .audio), let micInput = try? AVCaptureDeviceInput(device: mic),
                    self.multiSession.canAddInput(micInput) {
                     self.multiSession.addInputWithNoConnections(micInput)
@@ -556,19 +643,41 @@ enum CameraError: LocalizedError {
                     }
                 }
                 self.multiSession.commitConfiguration()
-                self.setWidestZoom(on: backDevice); self.setWidestZoom(on: frontDevice)
+                for connection in [backConnection, frontConnection] {
+                    if connection.isVideoRotationAngleSupported(0) { connection.videoRotationAngle = 0 }
+                }
+                let backMinimum: CGFloat = backDevice.deviceType == .builtInUltraWideCamera ? 0.5 : 1
+                let backLimit = min(5, backMinimum * backDevice.maxAvailableVideoZoomFactor / backDevice.minAvailableVideoZoomFactor)
+                let backZoom = min(1, backLimit)
+                try backDevice.lockForConfiguration()
+                backDevice.videoZoomFactor = min(backDevice.minAvailableVideoZoomFactor * backZoom / backMinimum, backDevice.maxAvailableVideoZoomFactor)
+                backDevice.unlockForConfiguration()
+                self.setWidestZoom(on: frontDevice)
                 self.backInput = backInput; self.frontInput = frontInput
                 self.backVideoOutput = backOutput; self.frontVideoOutput = frontOutput; self.audioOutput = audioOutput
                 self.connectPreviewLayersIfPossible()
                 self.multiSession.startRunning()
                 guard self.multiSession.isRunning else { throw CameraError.configurationFailed }
+                let limits: [CameraSide: CGFloat] = [
+                    .back: backLimit,
+                    .front: min(5, frontDevice.maxAvailableVideoZoomFactor / frontDevice.minAvailableVideoZoomFactor)
+                ]
                 Task { @MainActor in
                     guard self.videoPreparationID == preparationID else { return }
+                    self.captureRotations = [
+                        .back: AVCaptureDevice.RotationCoordinator(device: backDevice, previewLayer: nil),
+                        .front: AVCaptureDevice.RotationCoordinator(device: frontDevice, previewLayer: nil)
+                    ]
+                    self.videoZoom = [.back: backZoom, .front: 1]
+                    self.videoMinimumZoom = [.back: backMinimum, .front: 1]
+                    self.videoZoomLimits = limits
                     self.isVideoReady = true
                 }
             } catch {
                 Task { @MainActor in
+                    guard self.videoPreparationID == preparationID else { return }
                     self.isVideoReady = false
+                    self.videoSetupFailed = true
                     self.errorMessage = error.localizedDescription
                 }
             }
@@ -598,12 +707,10 @@ enum CameraError: LocalizedError {
         device.unlockForConfiguration()
     }
 
-    private func cameraDevice(for side: CameraSide, multiCam: Bool) throws -> AVCaptureDevice {
-        let types: [AVCaptureDevice.DeviceType]
-        if side == .front, multiCam { types = [.builtInWideAngleCamera] }
-        else if side == .front { types = [.builtInTrueDepthCamera, .builtInWideAngleCamera] }
-        else if multiCam { types = [.builtInUltraWideCamera, .builtInWideAngleCamera] }
-        else { types = [.builtInTripleCamera, .builtInDualWideCamera, .builtInUltraWideCamera, .builtInWideAngleCamera] }
+    private func photoDevice(for side: CameraSide) throws -> AVCaptureDevice {
+        let types: [AVCaptureDevice.DeviceType] = side == .front
+            ? [.builtInTrueDepthCamera, .builtInWideAngleCamera]
+            : [.builtInTripleCamera, .builtInDualWideCamera, .builtInUltraWideCamera, .builtInWideAngleCamera]
         let devices = AVCaptureDevice.DiscoverySession(deviceTypes: types, mediaType: .video, position: side.position).devices
         guard let device = devices.first else { throw CameraError.cameraUnavailable }
         return device
@@ -737,46 +844,80 @@ final class PreviewUIView: UIView {
 
 struct MultiCameraPreview: UIViewRepresentable {
     let controller: CameraController
+    let primary: CameraSide
     func makeUIView(context: Context) -> MultiPreviewUIView {
         let view = MultiPreviewUIView(session: controller.multiSession)
+        view.primary = primary
         controller.attachPreviewLayers(back: view.backLayer, front: view.frontLayer)
         return view
     }
     func updateUIView(_ view: MultiPreviewUIView, context: Context) {
-        controller.attachPreviewLayers(back: view.backLayer, front: view.frontLayer)
+        view.primary = primary
     }
 }
 
 final class MultiPreviewUIView: UIView {
     let backLayer: AVCaptureVideoPreviewLayer
     let frontLayer: AVCaptureVideoPreviewLayer
+    var primary: CameraSide = .back {
+        didSet { if primary != oldValue { setNeedsLayout() } }
+    }
     init(session: AVCaptureSession) {
         backLayer = AVCaptureVideoPreviewLayer(sessionWithNoConnection: session)
         frontLayer = AVCaptureVideoPreviewLayer(sessionWithNoConnection: session)
         super.init(frame: .zero)
         backLayer.videoGravity = .resizeAspectFill; frontLayer.videoGravity = .resizeAspectFill
-        frontLayer.cornerRadius = 16; frontLayer.masksToBounds = true
-        frontLayer.borderColor = UIColor.white.cgColor; frontLayer.borderWidth = 2
+        frontLayer.setAffineTransform(CGAffineTransform(scaleX: -1, y: 1))
         layer.addSublayer(backLayer); layer.addSublayer(frontLayer)
     }
     required init?(coder: NSCoder) { fatalError() }
     override func layoutSubviews() {
-        super.layoutSubviews(); backLayer.frame = bounds
-        let pipWidth = bounds.width * 0.31
-        frontLayer.frame = CGRect(x: 14, y: 14, width: pipWidth, height: pipWidth * 4 / 3)
+        super.layoutSubviews()
+        let main = primary == .front ? frontLayer : backLayer
+        let inset = primary == .front ? backLayer : frontLayer
+        let scale = bounds.width / MultiCamRecorder.outputSize.width
+        let insetFrame = CGRect(x: 38 * scale, y: 38 * scale, width: 335 * scale, height: 447 * scale)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        main.bounds = CGRect(origin: .zero, size: bounds.size)
+        main.position = CGPoint(x: bounds.midX, y: bounds.midY)
+        main.zPosition = 0
+        main.cornerRadius = 0
+        main.borderWidth = 0
+        inset.bounds = CGRect(origin: .zero, size: insetFrame.size)
+        inset.position = CGPoint(x: insetFrame.midX, y: insetFrame.midY)
+        inset.zPosition = 1
+        inset.cornerRadius = 44 * scale
+        inset.masksToBounds = true
+        inset.borderColor = UIColor.black.cgColor
+        inset.borderWidth = 9 * scale
+        CATransaction.commit()
     }
 }
 
 private final class MultiCamRecorder: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureAudioDataOutputSampleBufferDelegate {
+    static let maximumDuration = CMTime(seconds: 60, preferredTimescale: 600)
+    static let outputSize = CGSize(width: 1080, height: 1440)
     private let outputURL: URL, queue: DispatchQueue
+    private let primary: CameraSide
+    private let backAngle: CGFloat
+    private let frontAngle: CGFloat
     private let context = CIContext(options: [.cacheIntermediates: false])
     private var writer: AVAssetWriter?, videoInput: AVAssetWriterInput?, audioInput: AVAssetWriterInput?
-    private var adaptor: AVAssetWriterInputPixelBufferAdaptor?, latestFront: CIImage?, startTime: CMTime?
+    private var adaptor: AVAssetWriterInputPixelBufferAdaptor?, latestInset: CIImage?, startTime: CMTime?
+    private var reachedDurationLimit = false
+    private var recordingError: Error?
     private var acceptingSamples = false
     private weak var backOutput: AVCaptureVideoDataOutput?, frontOutput: AVCaptureVideoDataOutput?, audioOutput: AVCaptureAudioDataOutput?
-    private let outputSize = CGSize(width: 1080, height: 1440)
 
-    init(outputURL: URL, callbackQueue: DispatchQueue) { self.outputURL = outputURL; self.queue = callbackQueue }
+    init(outputURL: URL, callbackQueue: DispatchQueue, primary: CameraSide,
+         backAngle: CGFloat, frontAngle: CGFloat) {
+        self.outputURL = outputURL
+        self.queue = callbackQueue
+        self.primary = primary
+        self.backAngle = backAngle
+        self.frontAngle = frontAngle
+    }
     func identify(back: AVCaptureVideoDataOutput?, front: AVCaptureVideoDataOutput?, audio: AVCaptureAudioDataOutput?) {
         backOutput = back; frontOutput = front; audioOutput = audio
     }
@@ -784,32 +925,60 @@ private final class MultiCamRecorder: NSObject, AVCaptureVideoDataOutputSampleBu
     func stop(completion: @escaping (Result<URL, Error>) -> Void) {
         queue.async {
             self.acceptingSamples = false
-            guard let writer = self.writer, writer.status == .writing else { completion(.failure(CameraError.recordingFailed)); return }
+            guard let writer = self.writer, writer.status == .writing else {
+                try? FileManager.default.removeItem(at: self.outputURL)
+                completion(.failure(self.recordingError ?? self.writer?.error ?? CameraError.recordingFailed))
+                return
+            }
+            if self.reachedDurationLimit, let startTime = self.startTime {
+                writer.endSession(atSourceTime: startTime + Self.maximumDuration)
+            }
             self.videoInput?.markAsFinished(); self.audioInput?.markAsFinished()
             writer.finishWriting {
-                writer.status == .completed ? completion(.success(self.outputURL)) : completion(.failure(writer.error ?? CameraError.recordingFailed))
+                if writer.status == .completed {
+                    completion(.success(self.outputURL))
+                } else {
+                    try? FileManager.default.removeItem(at: self.outputURL)
+                    completion(.failure(writer.error ?? CameraError.recordingFailed))
+                }
             }
         }
     }
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         guard acceptingSamples else { return }
-        if output === frontOutput {
-            if let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) { latestFront = CIImage(cvPixelBuffer: buffer) }
-        } else if output === backOutput { appendVideo(sampleBuffer) }
-        else if output === audioOutput { appendAudio(sampleBuffer) }
+        let mainOutput = primary == .front ? frontOutput : backOutput
+        let insetOutput = primary == .front ? backOutput : frontOutput
+        if output === audioOutput {
+            appendAudio(sampleBuffer)
+            return
+        }
+        guard let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        var image = CIImage(cvPixelBuffer: buffer)
+        let isFront = output === frontOutput
+        // AVFoundation uses clockwise angles. Core Image uses a y-up coordinate system.
+        let remainingAngle = (isFront ? frontAngle : backAngle) - connection.videoRotationAngle
+        image = image.transformed(by: CGAffineTransform(rotationAngle: -remainingAngle * .pi / 180))
+        if isFront { image = image.oriented(.upMirrored) }
+        if output === insetOutput {
+            latestInset = image
+        } else if output === mainOutput, let latestInset {
+            appendVideo(image, at: CMSampleBufferGetPresentationTimeStamp(sampleBuffer), inset: latestInset)
+        }
     }
 
-    private func configureWriter(at time: CMTime, formatHint: CMFormatDescription?) throws {
+    private func configureWriter(at time: CMTime) throws {
         try? FileManager.default.removeItem(at: outputURL)
         let writer = try AVAssetWriter(outputURL: outputURL, fileType: .mov)
+        let width = Int(Self.outputSize.width)
+        let height = Int(Self.outputSize.height)
         let videoSettings: [String: Any] = [
-            AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: 1080, AVVideoHeightKey: 1440,
+            AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: width, AVVideoHeightKey: height,
             AVVideoCompressionPropertiesKey: [AVVideoAverageBitRateKey: 8_000_000, AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel]
         ]
-        let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings, sourceFormatHint: formatHint)
+        let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
         videoInput.expectsMediaDataInRealTime = true
         let attributes: [String: Any] = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
-                                         kCVPixelBufferWidthKey as String: 1080, kCVPixelBufferHeightKey as String: 1440]
+                                         kCVPixelBufferWidthKey as String: width, kCVPixelBufferHeightKey as String: height]
         let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: videoInput, sourcePixelBufferAttributes: attributes)
         let audioInput = AVAssetWriterInput(mediaType: .audio, outputSettings: [
             AVFormatIDKey: kAudioFormatMPEG4AAC, AVNumberOfChannelsKey: 1, AVSampleRateKey: 44_100, AVEncoderBitRateKey: 96_000
@@ -823,36 +992,45 @@ private final class MultiCamRecorder: NSObject, AVCaptureVideoDataOutputSampleBu
         self.adaptor = adaptor; self.startTime = time
     }
 
-    private func appendVideo(_ sampleBuffer: CMSampleBuffer) {
-        let time = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-        if writer == nil {
-            do { try configureWriter(at: time, formatHint: CMSampleBufferGetFormatDescription(sampleBuffer)) }
-            catch { acceptingSamples = false; return }
+    private func appendVideo(_ image: CIImage, at time: CMTime, inset: CIImage) {
+        if let startTime {
+            let deadline = startTime + Self.maximumDuration
+            if time + CMTime(value: 1, timescale: 30) >= deadline {
+                reachedDurationLimit = true
+            }
+            guard time < deadline else { return }
         }
-        guard let source = CMSampleBufferGetImageBuffer(sampleBuffer), let videoInput, videoInput.isReadyForMoreMediaData,
+        if writer == nil {
+            do { try configureWriter(at: time) }
+            catch {
+                recordingError = error
+                acceptingSamples = false
+                return
+            }
+        }
+        guard let videoInput, videoInput.isReadyForMoreMediaData,
               let pool = adaptor?.pixelBufferPool else { return }
         var destination: CVPixelBuffer?
         guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &destination) == kCVReturnSuccess, let destination else { return }
-        var composite = aspectFill(CIImage(cvPixelBuffer: source), in: CGRect(origin: .zero, size: outputSize))
-        if let latestFront {
-            let margin: CGFloat = 38
-            let pipRect = CGRect(x: margin, y: outputSize.height - margin - 447, width: 335, height: 447)
-            let borderMask = roundedMask(in: pipRect, radius: 44)
-            let blackCard = CIImage(color: .black).cropped(to: pipRect)
-                .applyingFilter("CIBlendWithMask", parameters: [kCIInputBackgroundImageKey: composite, kCIInputMaskImageKey: borderMask])
-            let innerRect = pipRect.insetBy(dx: 9, dy: 9)
-            let innerMask = roundedMask(in: innerRect, radius: 35)
-            let frontImage = aspectFill(latestFront, in: innerRect)
-                .applyingFilter("CIBlendWithMask", parameters: [kCIInputBackgroundImageKey: blackCard, kCIInputMaskImageKey: innerMask])
-            composite = frontImage.composited(over: composite)
-        }
-        context.render(composite, to: destination, bounds: CGRect(origin: .zero, size: outputSize), colorSpace: CGColorSpaceCreateDeviceRGB())
+        let canvas = CGRect(origin: .zero, size: Self.outputSize)
+        let mainImage = aspectFill(image, in: canvas)
+        let pipRect = CGRect(x: 38, y: canvas.height - 38 - 447, width: 335, height: 447)
+        let borderMask = roundedMask(in: pipRect, radius: 44)
+        let blackCard = CIImage(color: .black).cropped(to: pipRect)
+            .applyingFilter("CIBlendWithMask", parameters: [kCIInputBackgroundImageKey: mainImage, kCIInputMaskImageKey: borderMask])
+        let innerRect = pipRect.insetBy(dx: 9, dy: 9)
+        let innerMask = roundedMask(in: innerRect, radius: 35)
+        let composite = aspectFill(inset, in: innerRect)
+            .applyingFilter("CIBlendWithMask", parameters: [kCIInputBackgroundImageKey: blackCard, kCIInputMaskImageKey: innerMask])
+        context.render(composite, to: destination, bounds: canvas, colorSpace: CGColorSpaceCreateDeviceRGB())
         adaptor?.append(destination, withPresentationTime: time)
     }
 
     private func appendAudio(_ sampleBuffer: CMSampleBuffer) {
+        let time = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         guard let writer, writer.status == .writing, let startTime,
-              CMSampleBufferGetPresentationTimeStamp(sampleBuffer) >= startTime,
+              time >= startTime, time < startTime + Self.maximumDuration,
+              time + CMSampleBufferGetDuration(sampleBuffer) <= startTime + Self.maximumDuration,
               let audioInput, audioInput.isReadyForMoreMediaData else { return }
         audioInput.append(sampleBuffer)
     }
