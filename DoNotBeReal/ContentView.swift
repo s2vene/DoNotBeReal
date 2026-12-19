@@ -303,7 +303,7 @@ private struct ResultView: View {
                     case .photos(let photos, let aspectRatio):
                         PhotoPairView(photos: photos, aspectRatio: aspectRatio, primaryIndex: $primaryIndex, pipCorner: $pipCorner)
                     case .video(let url, let aspectRatio):
-                        VideoPlayer(player: AVPlayer(url: url)).aspectRatio(aspectRatio.value, contentMode: .fit)
+                        LoopingVideoView(url: url, aspectRatio: aspectRatio)
                     }
                 }
                 .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
@@ -359,6 +359,25 @@ private struct ResultView: View {
             }
             catch { message = error.localizedDescription }
         }
+    }
+}
+
+private struct LoopingVideoView: View {
+    let url: URL
+    let aspectRatio: CaptureAspectRatio
+    @State private var player = AVQueuePlayer()
+    @State private var looper: AVPlayerLooper?
+
+    var body: some View {
+        VideoPlayer(player: player)
+            .aspectRatio(aspectRatio.value, contentMode: .fit)
+            .onAppear {
+                if looper == nil {
+                    looper = AVPlayerLooper(player: player, templateItem: AVPlayerItem(url: url))
+                }
+                player.play()
+            }
+            .onDisappear { player.pause() }
     }
 }
 
