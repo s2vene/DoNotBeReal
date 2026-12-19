@@ -24,7 +24,7 @@ struct CapturedPhoto {
     let image: UIImage
 }
 
-enum PhotoAspectRatio: String, CaseIterable, Identifiable {
+enum CaptureAspectRatio: String, CaseIterable, Identifiable {
     case standard = "3:4"
     case story = "9:16"
 
@@ -44,8 +44,8 @@ enum PiPCorner: CaseIterable {
 
 struct CaptureResult: Identifiable {
     enum Kind {
-        case photos([CapturedPhoto], aspectRatio: PhotoAspectRatio)
-        case video(URL)
+        case photos([CapturedPhoto], aspectRatio: CaptureAspectRatio)
+        case video(URL, aspectRatio: CaptureAspectRatio)
     }
     let id = UUID()
     let kind: Kind
@@ -54,7 +54,7 @@ struct CaptureResult: Identifiable {
         switch kind {
         case .photos(let photos, let aspectRatio):
             [PhotoCompositor.render(photos: photos, aspectRatio: aspectRatio, primaryIndex: primaryIndex, corner: corner)]
-        case .video(let url): [url]
+        case .video(let url, _): [url]
         }
     }
 
@@ -90,14 +90,14 @@ struct CaptureResult: Identifiable {
             case .photos(let photos, let aspectRatio):
                 let image = PhotoCompositor.render(photos: photos, aspectRatio: aspectRatio, primaryIndex: primaryIndex, corner: corner)
                 PHAssetChangeRequest.creationRequestForAsset(from: image)
-            case .video(let url): PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: url)
+            case .video(let url, _): PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: url)
             }
         }
     }
 }
 
 private enum PhotoCompositor {
-    static func render(photos: [CapturedPhoto], aspectRatio: PhotoAspectRatio, primaryIndex: Int, corner: PiPCorner) -> UIImage {
+    static func render(photos: [CapturedPhoto], aspectRatio: CaptureAspectRatio, primaryIndex: Int, corner: PiPCorner) -> UIImage {
         guard !photos.isEmpty else { return UIImage() }
         let canvasSize = aspectRatio.canvasSize
         let format = UIGraphicsImageRendererFormat()
@@ -252,7 +252,7 @@ enum CameraError: LocalizedError {
         }
     }
 
-    func capturePair(startingWith side: CameraSide, aspectRatio: PhotoAspectRatio) {
+    func capturePair(startingWith side: CameraSide, aspectRatio: CaptureAspectRatio) {
         guard !isBusy else { return }
         isBusy = true
         waitingImage = nil
@@ -338,14 +338,14 @@ enum CameraError: LocalizedError {
         setVideoZoom(abs(videoZoom[side, default: 1] - 1) < 0.05 ? alternate : 1, side: side)
     }
 
-    func startRecording(primary: CameraSide) {
+    func startRecording(primary: CameraSide, aspectRatio: CaptureAspectRatio) {
         guard isVideoReady, !isRecording, !isBusy,
               backVideoOutput != nil, frontVideoOutput != nil,
               let backRotation = captureRotations[.back],
               let frontRotation = captureRotations[.front] else { return }
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("DoNotBeReal-\(UUID().uuidString).mov")
         let recorder = MultiCamRecorder(
-            outputURL: url, callbackQueue: sampleQueue, primary: primary,
+            outputURL: url, callbackQueue: sampleQueue, primary: primary, aspectRatio: aspectRatio,
             backAngle: backRotation.videoRotationAngleForHorizonLevelCapture,
             frontAngle: frontRotation.videoRotationAngleForHorizonLevelCapture
         )
@@ -371,6 +371,7 @@ enum CameraError: LocalizedError {
 
     func stopRecording() {
         guard isRecording, let activeRecorder = recorder else { return }
+        let aspectRatio = activeRecorder.aspectRatio
         isRecording = false; timer?.invalidate(); timer = nil
         isBusy = true
         recorder = nil
@@ -382,7 +383,7 @@ enum CameraError: LocalizedError {
                 self.audioOutput?.setSampleBufferDelegate(nil, queue: nil)
                 self.isBusy = false
                 switch outcome {
-                case .success(let url): self.result = CaptureResult(kind: .video(url))
+                case .success(let url): self.result = CaptureResult(kind: .video(url, aspectRatio: aspectRatio))
                 case .failure(let error): self.errorMessage = error.localizedDescription
                 }
             }
@@ -875,7 +876,7 @@ final class MultiPreviewUIView: UIView {
         super.layoutSubviews()
         let main = primary == .front ? frontLayer : backLayer
         let inset = primary == .front ? backLayer : frontLayer
-        let scale = bounds.width / MultiCamRecorder.outputSize.width
+        let scale = bounds.width / CaptureAspectRatio.standard.canvasSize.width
         let insetFrame = CGRect(x: 38 * scale, y: 38 * scale, width: 335 * scale, height: 447 * scale)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -897,7 +898,7 @@ final class MultiPreviewUIView: UIView {
 
 private final class MultiCamRecorder: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureAudioDataOutputSampleBufferDelegate {
     static let maximumDuration = CMTime(seconds: 60, preferredTimescale: 600)
-    static let outputSize = CGSize(width: 1080, height: 1440)
+    let aspectRatio: CaptureAspectRatio
     private let outputURL: URL, queue: DispatchQueue
     private let primary: CameraSide
     private let backAngle: CGFloat
@@ -910,11 +911,12 @@ private final class MultiCamRecorder: NSObject, AVCaptureVideoDataOutputSampleBu
     private var acceptingSamples = false
     private weak var backOutput: AVCaptureVideoDataOutput?, frontOutput: AVCaptureVideoDataOutput?, audioOutput: AVCaptureAudioDataOutput?
 
-    init(outputURL: URL, callbackQueue: DispatchQueue, primary: CameraSide,
+    init(outputURL: URL, callbackQueue: DispatchQueue, primary: CameraSide, aspectRatio: CaptureAspectRatio,
          backAngle: CGFloat, frontAngle: CGFloat) {
         self.outputURL = outputURL
         self.queue = callbackQueue
         self.primary = primary
+        self.aspectRatio = aspectRatio
         self.backAngle = backAngle
         self.frontAngle = frontAngle
     }
@@ -969,8 +971,8 @@ private final class MultiCamRecorder: NSObject, AVCaptureVideoDataOutputSampleBu
     private func configureWriter(at time: CMTime) throws {
         try? FileManager.default.removeItem(at: outputURL)
         let writer = try AVAssetWriter(outputURL: outputURL, fileType: .mov)
-        let width = Int(Self.outputSize.width)
-        let height = Int(Self.outputSize.height)
+        let width = Int(aspectRatio.canvasSize.width)
+        let height = Int(aspectRatio.canvasSize.height)
         let videoSettings: [String: Any] = [
             AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: width, AVVideoHeightKey: height,
             AVVideoCompressionPropertiesKey: [AVVideoAverageBitRateKey: 8_000_000, AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel]
@@ -1012,7 +1014,7 @@ private final class MultiCamRecorder: NSObject, AVCaptureVideoDataOutputSampleBu
               let pool = adaptor?.pixelBufferPool else { return }
         var destination: CVPixelBuffer?
         guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &destination) == kCVReturnSuccess, let destination else { return }
-        let canvas = CGRect(origin: .zero, size: Self.outputSize)
+        let canvas = CGRect(origin: .zero, size: aspectRatio.canvasSize)
         let mainImage = aspectFill(image, in: canvas)
         let pipRect = CGRect(x: 38, y: canvas.height - 38 - 447, width: 335, height: 447)
         let borderMask = roundedMask(in: pipRect, radius: 44)

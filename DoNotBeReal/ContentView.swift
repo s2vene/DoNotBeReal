@@ -9,7 +9,8 @@ struct ContentView: View {
     @GestureState private var isMagnifying = false
     @State private var videoPinchStart: CGFloat?
     @State private var result: CaptureResult?
-    @AppStorage("photoAspectRatio") private var photoAspectRatio: PhotoAspectRatio = .standard
+    @AppStorage("photoAspectRatio") private var photoAspectRatio: CaptureAspectRatio = .standard
+    @AppStorage("videoAspectRatio") private var videoAspectRatio: CaptureAspectRatio = .standard
     private let isPreview: Bool
 
     init(isPreview: Bool = false) {
@@ -26,7 +27,7 @@ struct ContentView: View {
                     else if mode == .video { MultiCameraPreview(controller: camera, primary: videoPrimary) }
                     else { CameraPreview(session: camera.photoSession) }
                 }
-                .aspectRatio(mode == .photo ? photoAspectRatio.value : 3 / 4, contentMode: .fit)
+                .aspectRatio((mode == .photo ? photoAspectRatio : videoAspectRatio).value, contentMode: .fit)
                 .overlay(alignment: .top) { statusOverlay }
                 .overlay { waitingOverlay }
                 .overlay {
@@ -75,26 +76,28 @@ struct ContentView: View {
         HStack {
             Text("BeFake.").font(.title2.bold())
             Spacer()
-            if mode == .photo {
-                photoAspectRatioMenu
-            } else if camera.isRecording {
+            if mode == .video, camera.isRecording {
                 Label(camera.recordingTime.clockText, systemImage: "record.circle.fill")
                     .font(.system(.body, design: .monospaced).weight(.semibold)).foregroundStyle(.red)
             }
+            aspectRatioMenu
         }.padding(.vertical, 14)
     }
 
-    private var photoAspectRatioMenu: some View {
-        Menu {
-            Picker("사진 비율", selection: $photoAspectRatio) {
-                ForEach(PhotoAspectRatio.allCases) { aspectRatio in
+    private var aspectRatioMenu: some View {
+        let selection = mode == .photo ? $photoAspectRatio : $videoAspectRatio
+        let title = mode == .photo ? "사진 비율" : "동영상 비율"
+        let isLocked = camera.isBusy || camera.isRecording
+        return Menu {
+            Picker(title, selection: selection) {
+                ForEach(CaptureAspectRatio.allCases) { aspectRatio in
                     Text(aspectRatio == .story ? "9:16 (스토리)" : "3:4 (기본)")
                         .tag(aspectRatio)
                 }
             }
         } label: {
             HStack(spacing: 6) {
-                Text(photoAspectRatio.rawValue).monospacedDigit()
+                Text(selection.wrappedValue.rawValue).monospacedDigit()
                 Image(systemName: "chevron.down").font(.system(size: 9, weight: .bold))
             }
             .font(.subheadline.weight(.semibold))
@@ -105,10 +108,10 @@ struct ContentView: View {
                 Capsule().fill(.white.opacity(0.14)).frame(height: 32)
             }
         }
-        .disabled(camera.isBusy)
-        .opacity(camera.isBusy ? 0.45 : 1)
-        .accessibilityLabel("사진 비율")
-        .accessibilityValue(photoAspectRatio.rawValue)
+        .disabled(isLocked)
+        .opacity(isLocked ? 0.45 : 1)
+        .accessibilityLabel(title)
+        .accessibilityValue(selection.wrappedValue.rawValue)
     }
 
     private var cameraControlsOverlay: some View {
@@ -227,7 +230,7 @@ struct ContentView: View {
             Button {
                 if mode == .photo { camera.capturePair(startingWith: firstCamera, aspectRatio: photoAspectRatio) }
                 else if camera.isRecording { camera.stopRecording() }
-                else { camera.startRecording(primary: videoPrimary) }
+                else { camera.startRecording(primary: videoPrimary, aspectRatio: videoAspectRatio) }
             } label: {
                 ZStack {
                     Circle().stroke(.white, lineWidth: 4).frame(width: 78, height: 78)
@@ -299,7 +302,8 @@ private struct ResultView: View {
                     switch result.kind {
                     case .photos(let photos, let aspectRatio):
                         PhotoPairView(photos: photos, aspectRatio: aspectRatio, primaryIndex: $primaryIndex, pipCorner: $pipCorner)
-                    case .video(let url): VideoPlayer(player: AVPlayer(url: url)).aspectRatio(3 / 4, contentMode: .fit)
+                    case .video(let url, let aspectRatio):
+                        VideoPlayer(player: AVPlayer(url: url)).aspectRatio(aspectRatio.value, contentMode: .fit)
                     }
                 }
                 .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
@@ -360,7 +364,7 @@ private struct ResultView: View {
 
 private struct PhotoPairView: View {
     let photos: [CapturedPhoto]
-    let aspectRatio: PhotoAspectRatio
+    let aspectRatio: CaptureAspectRatio
     @Binding var primaryIndex: Int
     @Binding var pipCorner: PiPCorner
     @GestureState private var dragOffset: CGSize = .zero
